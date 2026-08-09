@@ -114,7 +114,7 @@ export function buildApp(
   // user-facing routes trust the gateway-verified X-User-Id header, same pattern every other
   // service in this project uses -- this service never verifies JWTs itself
   app.addHook("preHandler", async (request: FastifyRequest, reply: FastifyReply) => {
-    if (request.url.startsWith("/internal/") || request.url === "/healthz") return;
+    if (request.url.startsWith("/internal/") || request.url.split("?")[0] === "/healthz") return;
     const userId = request.headers["x-user-id"];
     if (!userId) {
       return reply.code(401).send({ error: "missing X-User-Id header" });
@@ -223,6 +223,26 @@ export function buildApp(
       return reply.send({ ok: true, paymentId: payment.id });
     },
   );
+
+  // admin dashboard: platform-wide payout ledger, optionally filtered by status -- the
+  // aggregate view across every payout, distinct from a user's own /payouts (self-only).
+  app.get<{ Querystring: { status?: string } }>("/admin/payouts", async (request, reply) => {
+    if (!isAdminRole(request.headers["x-user-role"])) {
+      return reply.code(403).send({ error: "admin access required" });
+    }
+    const status = request.query.status as Parameters<typeof paymentRepository.listAllPayouts>[0];
+    return paymentRepository.listAllPayouts(status);
+  });
+
+  // admin dashboard: platform fee revenue, grouped by day and payment type (resolution/
+  // seminar_entry/gd_organizer/gd_entry) -- the aggregate the Finance section needs, built
+  // straight off the existing payments table, no new schema.
+  app.get("/admin/revenue", async (request, reply) => {
+    if (!isAdminRole(request.headers["x-user-role"])) {
+      return reply.code(403).send({ error: "admin access required" });
+    }
+    return paymentRepository.getRevenueSummary();
+  });
 
   app.get<{ Querystring: ListPaymentsQuery }>("/payments", async (request) => {
     const userId = request.headers["x-user-id"] as string;
