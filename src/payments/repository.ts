@@ -64,6 +64,17 @@ export interface PaymentRepository {
   listHeldPayoutsPastHold(now: string): Promise<Payout[]>;
   markPayoutReleased(id: string): Promise<Payout>;
   markPayoutWithheld(id: string): Promise<Payout>;
+
+  // admin-only: platform-wide, not scoped to one user (see /admin/payouts, /admin/revenue)
+  listAllPayouts(status?: PayoutStatus): Promise<Payout[]>;
+  getRevenueSummary(): Promise<RevenueSummaryRow[]>;
+}
+
+export interface RevenueSummaryRow {
+  day: string; // YYYY-MM-DD
+  type: PaymentType;
+  totalFeeCents: number;
+  count: number;
 }
 
 // in-memory implementation used by tests -- mirrors the Postgres one's exact behavior
@@ -200,5 +211,28 @@ export class InMemoryPaymentRepository implements PaymentRepository {
     const updated: Payout = { ...payout, status: "withheld" };
     this.payouts.set(id, updated);
     return updated;
+  }
+
+  async listAllPayouts(status?: PayoutStatus): Promise<Payout[]> {
+    return Array.from(this.payouts.values())
+      .filter((p) => !status || p.status === status)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async getRevenueSummary(): Promise<RevenueSummaryRow[]> {
+    const rows = new Map<string, RevenueSummaryRow>();
+    for (const p of this.payments.values()) {
+      if (p.status !== "completed" || p.platformFeeCents == null) continue;
+      const day = p.createdAt.slice(0, 10);
+      const key = `${day}|${p.type}`;
+      const existing = rows.get(key);
+      if (existing) {
+        existing.totalFeeCents += p.platformFeeCents;
+        existing.count += 1;
+      } else {
+        rows.set(key, { day, type: p.type, totalFeeCents: p.platformFeeCents, count: 1 });
+      }
+    }
+    return Array.from(rows.values()).sort((a, b) => b.day.localeCompare(a.day));
   }
 }
