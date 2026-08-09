@@ -5,6 +5,8 @@ import {
   PaymentFilters,
   PaymentRepository,
   Payout,
+  PayoutStatus,
+  RevenueSummaryRow,
 } from "./repository.js";
 
 function rowToPayment(row: any): Payment {
@@ -167,5 +169,32 @@ export class PostgresPaymentRepository implements PaymentRepository {
   async markPayoutWithheld(id: string): Promise<Payout> {
     const { rows } = await this.pool.query(`UPDATE payouts SET status = 'withheld' WHERE id = $1 RETURNING *`, [id]);
     return rowToPayout(rows[0]);
+  }
+
+  async listAllPayouts(status?: PayoutStatus): Promise<Payout[]> {
+    const { rows } = status
+      ? await this.pool.query("SELECT * FROM payouts WHERE status = $1 ORDER BY created_at DESC", [status])
+      : await this.pool.query("SELECT * FROM payouts ORDER BY created_at DESC");
+    return rows.map(rowToPayout);
+  }
+
+  async getRevenueSummary(): Promise<RevenueSummaryRow[]> {
+    const { rows } = await this.pool.query(`
+      SELECT
+        to_char(created_at, 'YYYY-MM-DD') AS day,
+        type,
+        SUM(platform_fee_cents)::bigint AS total_fee_cents,
+        COUNT(*)::int AS count
+      FROM payments
+      WHERE status = 'completed' AND platform_fee_cents IS NOT NULL
+      GROUP BY day, type
+      ORDER BY day DESC
+    `);
+    return rows.map((r) => ({
+      day: r.day,
+      type: r.type,
+      totalFeeCents: Number(r.total_fee_cents),
+      count: r.count,
+    }));
   }
 }
