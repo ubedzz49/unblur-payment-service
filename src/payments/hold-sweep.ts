@@ -1,11 +1,9 @@
+import { formatRupees } from "../money.js";
 import { ComplaintClient } from "../complaints/client.js";
 import { NotificationClient } from "../notifications/client.js";
 import { PaymentRepository } from "./repository.js";
 import { logger } from "../logger.js";
 
-function formatCents(amountCents: number): string {
-  return `₹${(amountCents / 100).toFixed(2)}`;
-}
 
 // resolves every payout whose hold window has passed: releases it (and notifies the recipient)
 // if there's no complaint or it was dismissed, leaves it held if a complaint is still open, or
@@ -47,7 +45,7 @@ export async function sweepHeldPayouts(
             referenceType: "payment",
             referenceId: payment.id,
             title: "Payout received",
-            body: `You've received a payout of ${formatCents(payout.amountCents)}.`,
+            body: `You've received a payout of ${formatRupees(payout.amountCents)}.`,
           });
         } catch (err) {
           logger.warn({ payoutId: payout.id, err }, "failed to send payout_received notification");

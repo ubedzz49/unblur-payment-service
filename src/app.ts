@@ -1,3 +1,4 @@
+import { formatRupees } from "./money.js";
 import Fastify, { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { FakeSandboxGateway, PaymentGateway } from "./gateway/provider.js";
 import { logger } from "./logger.js";
@@ -47,9 +48,6 @@ function isUuidLike(value: unknown): value is string {
 }
 
 // no currency-formatting convention exists elsewhere in this codebase yet -- plain rupee string
-function formatCents(amountCents: number): string {
-  return `₹${(amountCents / 100).toFixed(2)}`;
-}
 
 export function buildApp(
   paymentRepository: PaymentRepository = new InMemoryPaymentRepository(),
@@ -301,7 +299,7 @@ export function buildApp(
         referenceType: "payment",
         referenceId: payment.id,
         title: "Payment confirmed",
-        body: `Your payment of ${formatCents(payment.amountCents)} has been confirmed.`,
+        body: `Your payment of ${formatRupees(payment.amountCents)} has been confirmed.`,
       });
     } catch (err) {
       request.log.warn({ paymentId: payment.id, err }, "failed to send payment_confirmed notification");
@@ -363,7 +361,7 @@ export function buildApp(
             referenceType: "payment",
             referenceId: payment.id,
             title: "Payout received",
-            body: `You've received a payout of ${formatCents(payment.recipientAmountCents)}.`,
+            body: `You've received a payout of ${formatRupees(payment.recipientAmountCents)}.`,
           });
         } catch (err) {
           request.log.warn({ paymentId: payment.id, err }, "failed to send payout_received notification");
