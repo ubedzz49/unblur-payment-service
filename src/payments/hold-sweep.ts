@@ -1,7 +1,10 @@
-import { formatRupees } from "../money.js";
+import { formatAmount } from "../money.js";
 import { ComplaintClient } from "../complaints/client.js";
 import { NotificationClient } from "../notifications/client.js";
-import { PaymentRepository } from "./repository.js";
+import { Payment, PaymentRepository, Payout } from "./repository.js";
+
+// what a released payout still needs beyond the status change (a credits payout lands in the wallet)
+export type SettlePayout = (payment: Payment, payout: Payout) => Promise<void>;
 import { logger } from "../logger.js";
 
 
@@ -14,6 +17,7 @@ export async function sweepHeldPayouts(
   complaintClient: ComplaintClient,
   notificationClient: NotificationClient,
   now: string = new Date().toISOString(),
+  settle: SettlePayout = async () => {},
 ): Promise<{ released: string[]; withheld: string[]; stillHeld: string[]; failed: string[] }> {
   const released: string[] = [];
   const withheld: string[] = [];
@@ -37,6 +41,7 @@ export async function sweepHeldPayouts(
 
       if (!complaint || (complaint.status === "resolved" && complaint.outcome === "dismissed")) {
         await paymentRepository.markPayoutReleased(payout.id);
+        await settle(payment, payout);
         released.push(payout.id);
         try {
           await notificationClient.notify({
@@ -45,7 +50,7 @@ export async function sweepHeldPayouts(
             referenceType: "payment",
             referenceId: payment.id,
             title: "Payout received",
-            body: `You've received a payout of ${formatRupees(payout.amountCents)}.`,
+            body: `You've received a payout of ${formatAmount(payout.amountCents, payment.currency)}.`,
           });
         } catch (err) {
           logger.warn({ payoutId: payout.id, err }, "failed to send payout_received notification");
@@ -72,10 +77,11 @@ export function startHoldSweeper(
   paymentRepository: PaymentRepository,
   complaintClient: ComplaintClient,
   notificationClient: NotificationClient,
+  settle?: SettlePayout,
   intervalMs = 60_000,
 ): NodeJS.Timeout {
   return setInterval(() => {
-    sweepHeldPayouts(paymentRepository, complaintClient, notificationClient).catch((err) => {
+    sweepHeldPayouts(paymentRepository, complaintClient, notificationClient, undefined, settle).catch((err) => {
       logger.error({ err }, "payout hold sweep failed");
     });
   }, intervalMs);

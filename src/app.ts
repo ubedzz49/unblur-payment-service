@@ -1,4 +1,3 @@
-import { formatRupees } from "./money.js";
 import Fastify, { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { FakeSandboxGateway, PaymentGateway } from "./gateway/provider.js";
 import { logger } from "./logger.js";
@@ -12,6 +11,18 @@ import {
 } from "./payments/repository.js";
 import { FakeNotificationClient, NotificationClient } from "./notifications/client.js";
 import { AuditLogClient, FakeAuditLogClient } from "./admin/audit-log-client.js";
+import { CreditWallet, InMemoryCreditRepository } from "./credits/wallet.js";
+import { CreditsMethod, MoneyMethod, PaymentMethods } from "./payment-methods.js";
+import { FakeParentsClient, ParentsClient, SpendLimitGuard } from "./parents/spend-limit.js";
+import { splitFee } from "./fees.js";
+import { formatAmount } from "./money.js";
+
+// The newer modules, passed as one object so tests and index.ts set only what they need.
+export interface PaymentServiceModules {
+  wallet?: CreditWallet;
+  parentsClient?: ParentsClient;
+  now?: () => Date;
+}
 
 // superadmin is a strictly higher tier than admin (Version 9 RBAC) -- anywhere "admin" is
 // allowed, "superadmin" is too
@@ -26,6 +37,7 @@ interface CollectBody {
   referenceType?: string;
   referenceId?: string;
   recipientUserId?: string;
+  currency?: string;
 }
 
 interface ListPaymentsQuery {
@@ -33,15 +45,8 @@ interface ListPaymentsQuery {
   status?: string;
 }
 
-const VALID_TYPES: PaymentType[] = ["resolution", "seminar_entry", "gd_organizer", "gd_entry"];
-const VALID_REFERENCE_TYPES: ReferenceType[] = ["booking", "seminar_registration", "gd", "gd_participant"];
-
-// 10% platform cut, matches the design doc's fee split -- integer cents, rounded rather than
-// truncated so the fee+recipient split always sums back to the original amount
-function splitFee(amountCents: number): { platformFeeCents: number; recipientAmountCents: number } {
-  const platformFeeCents = Math.round(amountCents * 0.1);
-  return { platformFeeCents, recipientAmountCents: amountCents - platformFeeCents };
-}
+const VALID_TYPES: PaymentType[] = ["resolution", "seminar_entry", "gd_organizer", "gd_entry", "answer_clip"];
+const VALID_REFERENCE_TYPES: ReferenceType[] = ["booking", "seminar_registration", "gd", "gd_participant", "clip_purchase"];
 
 function isUuidLike(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
@@ -55,7 +60,11 @@ export function buildApp(
   internalServiceToken: string | undefined = process.env.INTERNAL_SERVICE_TOKEN,
   notificationClient: NotificationClient = new FakeNotificationClient(),
   auditLogClient: AuditLogClient = new FakeAuditLogClient(),
+  modules: PaymentServiceModules = {},
 ): FastifyInstance {
+  const wallet = modules.wallet ?? new CreditWallet(new InMemoryCreditRepository());
+  const methods = new PaymentMethods(new MoneyMethod(paymentGateway), new CreditsMethod(wallet));
+  const spendLimits = new SpendLimitGuard(modules.parentsClient ?? new FakeParentsClient(), paymentRepository, modules.now);
   const app = Fastify(
     process.env.NODE_ENV === "test"
       ? { logger: false }
@@ -120,7 +129,7 @@ export function buildApp(
   });
 
   app.post<{ Body: CollectBody }>("/internal/payments/collect", async (request, reply) => {
-    const { userId, amountCents, type, referenceType, referenceId, recipientUserId } = request.body ?? {};
+    const { userId, amountCents, type, referenceType, referenceId, recipientUserId, currency = "INR" } = request.body ?? {};
 
     if (!isUuidLike(userId)) {
       return reply.code(400).send({ error: "userId is required" });
@@ -140,6 +149,13 @@ export function buildApp(
     if (recipientUserId !== undefined && !isUuidLike(recipientUserId)) {
       return reply.code(400).send({ error: "recipientUserId must be a non-empty string when present" });
     }
+    if (currency !== "INR" && currency !== "CREDITS") {
+      return reply.code(400).send({ error: "currency must be INR or CREDITS" });
+    }
+    // credits pay for 1:1 help only: seminars, GDs and clips are priced in rupees
+    if (currency === "CREDITS" && type !== "resolution") {
+      return reply.code(400).send({ error: "only 1:1 sessions can be paid in credits" });
+    }
 
     // idempotent on (referenceType, referenceId) -- a retried collect call for the same booking
     // returns the existing payment rather than erroring or double-charging
@@ -156,6 +172,7 @@ export function buildApp(
       referenceType: referenceType as ReferenceType,
       referenceId,
       recipientUserId: recipientUserId ?? null,
+      currency,
     };
     const payment = await paymentRepository.create(input);
     request.log.info({ paymentId: payment.id }, "payment collected, pending confirmation");
@@ -169,6 +186,7 @@ export function buildApp(
   // either, so this is the honest sandbox equivalent.
   async function refundPayment(payment: Payment) {
     await paymentRepository.markRefunded(payment.id);
+    await methods.for(payment).refund(payment);
     const payout = await paymentRepository.getPayoutByPaymentId(payment.id);
     if (payout && payout.status !== "failed") {
       await paymentRepository.markPayoutFailed(payout.id);
@@ -275,7 +293,29 @@ export function buildApp(
       return reply.code(409).send({ error: `cannot confirm a payment with status ${payment.status}` });
     }
 
-    const outcome = paymentGateway.simulateOutcome(payment.id, payment.amountCents);
+    if (payment.currency === "INR") {
+      let check;
+      try {
+        check = await spendLimits.check(payment.userId, payment.amountCents);
+      } catch (err) {
+        request.log.warn({ paymentId: payment.id, err }, "couldn't read the parent spend limit, payment not confirmed");
+        return reply.code(503).send({ error: "we couldn't check your spending limit just now, please try again in a minute" });
+      }
+      if (!check.allowed) {
+        request.log.info({ paymentId: payment.id }, "payment refused: over the parent's monthly limit");
+        return reply.code(402).send({
+          error: `this would go over the monthly limit your parent set (${formatAmount(check.limitCents, "INR")}, ${formatAmount(check.spentCents, "INR")} spent so far)`,
+          code: "parent_limit",
+        });
+      }
+    }
+
+    const outcome = await methods.for(payment).charge(payment);
+
+    if (outcome === "insufficient_credits") {
+      const balance = await wallet.balance(payment.userId);
+      return reply.code(402).send({ error: `not enough credits: this needs ${payment.amountCents}, you have ${balance}`, code: "insufficient_credits", balance });
+    }
 
     if (outcome === "failed") {
       const updated = await paymentRepository.markFailed(payment.id);
@@ -283,7 +323,7 @@ export function buildApp(
       return reply.send(updated);
     }
 
-    const { platformFeeCents, recipientAmountCents } = splitFee(payment.amountCents);
+    const { platformFeeCents, recipientAmountCents } = splitFee(payment.type, payment.currency, payment.amountCents);
     const updated = await paymentRepository.markCompleted(payment.id, platformFeeCents, recipientAmountCents);
 
     // the payout itself no longer happens here -- it's now gated on the resolver's real meeting
@@ -299,7 +339,7 @@ export function buildApp(
         referenceType: "payment",
         referenceId: payment.id,
         title: "Payment confirmed",
-        body: `Your payment of ${formatRupees(payment.amountCents)} has been confirmed.`,
+        body: `Your payment of ${formatAmount(payment.amountCents, payment.currency)} has been confirmed.`,
       });
     } catch (err) {
       request.log.warn({ paymentId: payment.id, err }, "failed to send payment_confirmed notification");
@@ -354,6 +394,7 @@ export function buildApp(
       // "hold" doesn't notify yet -- the recipient is told once the hold-window sweep actually
       // releases it (see hold-sweep.ts). Only an immediate "release" notifies right away.
       if (decision === "release") {
+        await methods.for(payment).settlePayout(payout);
         try {
           await notificationClient.notify({
             userId: payment.recipientUserId,
@@ -361,7 +402,7 @@ export function buildApp(
             referenceType: "payment",
             referenceId: payment.id,
             title: "Payout received",
-            body: `You've received a payout of ${formatRupees(payment.recipientAmountCents)}.`,
+            body: `You've received a payout of ${formatAmount(payment.recipientAmountCents, payment.currency)}.`,
           });
         } catch (err) {
           request.log.warn({ paymentId: payment.id, err }, "failed to send payout_received notification");
@@ -372,6 +413,20 @@ export function buildApp(
       return reply.code(201).send({ payoutId: payout.id, status: payout.status });
     },
   );
+
+  // the signed-in person's teach-to-learn credits
+  app.get("/credits", async (request) => {
+    const userId = request.headers["x-user-id"] as string;
+    const [balance, history] = await Promise.all([wallet.balance(userId), wallet.history(userId, 20)]);
+    return { balance, history };
+  });
+
+  // internal: rupees a person has paid since a time (the parent view's "spent this month")
+  app.get<{ Params: { id: string }; Querystring: { since?: string } }>("/internal/users/:id/spend", async (request, reply) => {
+    const since = request.query.since;
+    if (!since || Number.isNaN(new Date(since).getTime())) return reply.code(400).send({ error: "since must be an ISO date" });
+    return { totalCents: await paymentRepository.sumCompletedSince(request.params.id, new Date(since).toISOString(), "INR") };
+  });
 
   app.get("/payouts", async (request) => {
     const userId = request.headers["x-user-id"] as string;

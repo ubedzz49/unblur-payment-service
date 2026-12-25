@@ -1,5 +1,7 @@
-export type PaymentType = "resolution" | "seminar_entry" | "gd_organizer" | "gd_entry";
-export type ReferenceType = "booking" | "seminar_registration" | "gd" | "gd_participant";
+export type PaymentType = "resolution" | "seminar_entry" | "gd_organizer" | "gd_entry" | "answer_clip";
+export type ReferenceType = "booking" | "seminar_registration" | "gd" | "gd_participant" | "clip_purchase";
+// INR amounts are in paise; CREDITS amounts are credits (1 credit = 1 minute of help)
+export type Currency = "INR" | "CREDITS";
 export type PaymentStatus = "pending" | "completed" | "failed" | "refunded";
 export type PayoutStatus = "pending" | "completed" | "failed" | "withheld" | "held";
 
@@ -51,6 +53,8 @@ export interface PaymentRepository {
   getById(id: string): Promise<Payment | null>;
   getByReference(referenceType: string, referenceId: string): Promise<Payment | null>;
   listByUser(userId: string, filters?: PaymentFilters): Promise<Payment[]>;
+  // total of a payer's completed (not refunded) payments in one currency since a time
+  sumCompletedSince(userId: string, sinceIso: string, currency: Currency): Promise<number>;
   markCompleted(id: string, platformFeeCents: number, recipientAmountCents: number): Promise<Payment>;
   markFailed(id: string): Promise<Payment>;
   markRefunded(id: string): Promise<Payment>;
@@ -113,6 +117,12 @@ export class InMemoryPaymentRepository implements PaymentRepository {
       if (p.referenceType === referenceType && p.referenceId === referenceId) return p;
     }
     return null;
+  }
+
+  async sumCompletedSince(userId: string, sinceIso: string, currency: Currency): Promise<number> {
+    return Array.from(this.payments.values())
+      .filter((p) => p.userId === userId && p.status === "completed" && p.currency === currency && p.createdAt >= sinceIso)
+      .reduce((n, p) => n + p.amountCents, 0);
   }
 
   async listByUser(userId: string, filters?: PaymentFilters): Promise<Payment[]> {
