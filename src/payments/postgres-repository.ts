@@ -1,6 +1,7 @@
 import { Pool } from "pg";
 import {
   CreatePaymentInput,
+  Currency,
   Payment,
   PaymentFilters,
   PaymentRepository,
@@ -71,6 +72,16 @@ export class PostgresPaymentRepository implements PaymentRepository {
       [referenceType, referenceId],
     );
     return rows[0] ? rowToPayment(rows[0]) : null;
+  }
+
+  // served by idx_payments_user_status_created
+  async sumCompletedSince(userId: string, sinceIso: string, currency: Currency): Promise<number> {
+    const { rows } = await this.pool.query<{ total: string }>(
+      `SELECT coalesce(sum(amount_cents), 0) AS total FROM payments
+       WHERE user_id = $1 AND status = 'completed' AND created_at >= $2 AND currency = $3`,
+      [userId, sinceIso, currency],
+    );
+    return Number(rows[0].total);
   }
 
   async listByUser(userId: string, filters?: PaymentFilters): Promise<Payment[]> {
