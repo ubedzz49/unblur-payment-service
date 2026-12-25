@@ -15,6 +15,8 @@ const MIGRATION_LOCK_ID = 7264995;
 
 export async function runMigrations(pool: Pool): Promise<void> {
   const client = await pool.connect();
+  // index builds on a big table can outlast the normal statement timeout
+  await client.query("SET statement_timeout = 0");
   try {
     await client.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_ID]);
 
@@ -51,6 +53,7 @@ export async function runMigrations(pool: Pool): Promise<void> {
     }
   } finally {
     await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_ID]);
+    await client.query("RESET statement_timeout").catch(() => undefined);
     client.release();
   }
 }
