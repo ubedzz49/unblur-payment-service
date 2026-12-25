@@ -25,6 +25,15 @@ async function setupHeldPayout(overrides: { holdUntil?: string } = {}) {
 }
 
 describe("sweepHeldPayouts", () => {
+  it("settles a released payout so credits land in the wallet", async () => {
+    const { repo, payout } = await setupHeldPayout();
+    const settled: string[] = [];
+    await sweepHeldPayouts(repo, new FakeComplaintClient(), new FakeNotificationClient(), undefined, async (_p, po) => {
+      settled.push(po.id);
+    });
+    expect(settled).toEqual([payout.id]);
+  });
+
   it("releases a held payout with no complaint on file", async () => {
     const { repo, payout } = await setupHeldPayout();
     const complaintClient = new FakeComplaintClient();
