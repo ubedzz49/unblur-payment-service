@@ -72,6 +72,25 @@ export interface PaymentRepository {
   // admin-only: platform-wide, not scoped to one user (see /admin/payouts, /admin/revenue)
   listAllPayouts(status?: PayoutStatus): Promise<Payout[]>;
   getRevenueSummary(): Promise<RevenueSummaryRow[]>;
+  // one row per payment created in [from, to), newest first, at most `limit`; truncated when
+  // there were more
+  listRevenueFacts(fromIso: string, toIso: string, limit: number): Promise<{ rows: RevenueFact[]; truncated: boolean }>;
+}
+
+// A payment as the admin revenue analysis sees it: everything to slice by, nothing else.
+export interface RevenueFact {
+  id: string;
+  at: string;
+  type: PaymentType;
+  currency: string;
+  status: PaymentStatus;
+  amountCents: number;
+  feeCents: number;
+  helperCents: number;
+  payerId: string;
+  helperId: string | null;
+  // the helper's payout for this payment, if one was made
+  payoutStatus: PayoutStatus | null;
 }
 
 export interface RevenueSummaryRow {
@@ -227,6 +246,27 @@ export class InMemoryPaymentRepository implements PaymentRepository {
     return Array.from(this.payouts.values())
       .filter((p) => !status || p.status === status)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async listRevenueFacts(fromIso: string, toIso: string, limit: number) {
+    const payouts = new Map([...this.payouts.values()].map((p) => [p.paymentId, p.status]));
+    const all = [...this.payments.values()]
+      .filter((p) => p.createdAt >= fromIso && p.createdAt < toIso)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((p) => ({
+        id: p.id,
+        at: p.createdAt,
+        type: p.type,
+        currency: p.currency,
+        status: p.status,
+        amountCents: p.amountCents,
+        feeCents: p.platformFeeCents ?? 0,
+        helperCents: p.recipientAmountCents ?? 0,
+        payerId: p.userId,
+        helperId: p.recipientUserId,
+        payoutStatus: payouts.get(p.id) ?? null,
+      }));
+    return { rows: all.slice(0, limit), truncated: all.length > limit };
   }
 
   async getRevenueSummary(): Promise<RevenueSummaryRow[]> {

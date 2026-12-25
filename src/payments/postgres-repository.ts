@@ -8,6 +8,7 @@ import {
   Payout,
   PayoutStatus,
   RevenueSummaryRow,
+  RevenueFact,
 } from "./repository.js";
 
 function rowToPayment(row: any): Payment {
@@ -207,5 +208,35 @@ export class PostgresPaymentRepository implements PaymentRepository {
       totalFeeCents: Number(r.total_fee_cents),
       count: r.count,
     }));
+  }
+
+  // newest first off idx_payments_created; one extra row tells whether the range was cut short.
+  // The payout comes from a lateral lookup on idx_payouts_payment rather than a join that
+  // could duplicate a payment with more than one payout row.
+  async listRevenueFacts(fromIso: string, toIso: string, limit: number): Promise<{ rows: RevenueFact[]; truncated: boolean }> {
+    const { rows } = await this.pool.query(
+      `SELECT p.id, p.created_at, p.type, p.currency, p.status, p.amount_cents, p.platform_fee_cents,
+              p.recipient_amount_cents, p.user_id, p.recipient_user_id, po.status AS payout_status
+       FROM payments p
+       LEFT JOIN LATERAL (SELECT status FROM payouts WHERE payment_id = p.id ORDER BY created_at DESC LIMIT 1) po ON true
+       WHERE p.created_at >= $1 AND p.created_at < $2
+       ORDER BY p.created_at DESC
+       LIMIT $3`,
+      [fromIso, toIso, limit + 1],
+    );
+    const facts = rows.slice(0, limit).map((r) => ({
+      id: r.id,
+      at: new Date(r.created_at).toISOString(),
+      type: r.type,
+      currency: r.currency,
+      status: r.status,
+      amountCents: r.amount_cents,
+      feeCents: r.platform_fee_cents ?? 0,
+      helperCents: r.recipient_amount_cents ?? 0,
+      payerId: r.user_id,
+      helperId: r.recipient_user_id,
+      payoutStatus: r.payout_status ?? null,
+    }));
+    return { rows: facts, truncated: rows.length > limit };
   }
 }

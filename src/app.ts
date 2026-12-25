@@ -54,6 +54,27 @@ function isUuidLike(value: unknown): value is string {
 
 // no currency-formatting convention exists elsewhere in this codebase yet -- plain rupee string
 
+// at most this many payments per analysis request; the dashboard says when a range was cut short
+export const REVENUE_FACTS_LIMIT = 20_000;
+const DAY_MS = 86_400_000;
+const MAX_RANGE_DAYS = 3 * 366;
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+// the analysis date range: days in UTC, `to` inclusive (so the query runs to the next midnight)
+export function revenueRange(from: string | undefined, to: string | undefined, nowMs: number):
+  | { from: string; to: string; fromIso: string; toIso: string }
+  | { error: string } {
+  const toDay = to ?? new Date(nowMs).toISOString().slice(0, 10);
+  if (!DAY.test(toDay) || Number.isNaN(Date.parse(toDay))) return { error: "to must be a date (YYYY-MM-DD)" };
+  const toEnd = Date.parse(toDay) + DAY_MS;
+  const fromDay = from ?? new Date(toEnd - 90 * DAY_MS).toISOString().slice(0, 10);
+  if (!DAY.test(fromDay) || Number.isNaN(Date.parse(fromDay))) return { error: "from must be a date (YYYY-MM-DD)" };
+  const fromStart = Date.parse(fromDay);
+  if (fromStart >= toEnd) return { error: "from must not be after to" };
+  if (toEnd - fromStart > MAX_RANGE_DAYS * DAY_MS) return { error: "a range can be at most three years" };
+  return { from: fromDay, to: toDay, fromIso: new Date(fromStart).toISOString(), toIso: new Date(toEnd).toISOString() };
+}
+
 export function buildApp(
   paymentRepository: PaymentRepository = new InMemoryPaymentRepository(),
   paymentGateway: PaymentGateway = new FakeSandboxGateway(),
@@ -287,6 +308,19 @@ export function buildApp(
       return reply.code(403).send({ error: "admin access required" });
     }
     return paymentRepository.getRevenueSummary();
+  });
+
+  // admin revenue analysis: one row per payment in a date range, for the dashboard to filter,
+  // group and chart in any combination. from/to are days (YYYY-MM-DD, to inclusive); the default
+  // is the last 90 days, and a range is at most three years.
+  app.get<{ Querystring: { from?: string; to?: string } }>("/admin/revenue/facts", async (request, reply) => {
+    if (!isAdminRole(request.headers["x-user-role"])) {
+      return reply.code(403).send({ error: "admin access required" });
+    }
+    const range = revenueRange(request.query.from, request.query.to, Date.now());
+    if ("error" in range) return reply.code(400).send({ error: range.error });
+    const { rows, truncated } = await paymentRepository.listRevenueFacts(range.fromIso, range.toIso, REVENUE_FACTS_LIMIT);
+    return { from: range.from, to: range.to, truncated, rows };
   });
 
   app.get<{ Querystring: ListPaymentsQuery }>("/payments", async (request) => {
