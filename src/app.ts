@@ -184,6 +184,35 @@ export function buildApp(
   // real money movement to wait on), flips any payout for it to failed regardless of what state
   // it was sitting in. Money already paid out can't be cleanly un-paid-out in a real system
   // either, so this is the honest sandbox equivalent.
+  // Creates the recipient's payout. "release" pays now (and moves credits for a credits payment);
+  // "hold" waits for the hold-window sweep, which notifies once it releases; "withhold" never pays.
+  async function createPayout(payment: Payment, decision: "release" | "withhold" | "hold", holdUntil: string | undefined, log: FastifyBaseLogger) {
+    const payoutStatus = decision === "release" ? "pending" : decision === "withhold" ? "withheld" : "held";
+    const payout = await paymentRepository.createPayout(
+      payment.recipientUserId!,
+      payment.recipientAmountCents!,
+      payment.id,
+      payoutStatus,
+      decision === "hold" ? holdUntil : undefined,
+    );
+    if (decision === "release") {
+      await methods.for(payment).settlePayout(payout);
+      try {
+        await notificationClient.notify({
+          userId: payment.recipientUserId!,
+          type: "payout_received",
+          referenceType: "payment",
+          referenceId: payment.id,
+          title: "Payout received",
+          body: `You've received a payout of ${formatAmount(payment.recipientAmountCents!, payment.currency)}.`,
+        });
+      } catch (err) {
+        log.warn({ paymentId: payment.id, err }, "failed to send payout_received notification");
+      }
+    }
+    return payout;
+  }
+
   async function refundPayment(payment: Payment) {
     await paymentRepository.markRefunded(payment.id);
     await methods.for(payment).refund(payment);
@@ -326,9 +355,16 @@ export function buildApp(
     const { platformFeeCents, recipientAmountCents } = splitFee(payment.type, payment.currency, payment.amountCents);
     const updated = await paymentRepository.markCompleted(payment.id, platformFeeCents, recipientAmountCents);
 
-    // the payout itself no longer happens here -- it's now gated on the resolver's real meeting
-    // attendance, decided by Resolution Service at booking-completion time via
-    // POST /internal/payments/:id/release-payout (see the under-time payout rule)
+    // a session's payout waits for the resolver's real attendance, decided by Resolution Service
+    // at booking completion (POST /internal/payments/:id/release-payout). An answer clip has no
+    // live session to dispute, so the helper's share is paid as soon as the unlock is confirmed.
+    if (updated && updated.type === "answer_clip" && updated.recipientUserId && updated.recipientAmountCents) {
+      try {
+        await createPayout(updated, "release", undefined, request.log);
+      } catch (err) {
+        request.log.error({ paymentId: payment.id, err }, "clip payout failed, payment still confirmed");
+      }
+    }
 
     // notifications degrade gracefully -- same pattern as resolution-service's StatsClient,
     // never let this block or fail the confirm itself
@@ -382,37 +418,20 @@ export function buildApp(
         return reply.send({ payoutId: null, status: "no_recipient" });
       }
 
-      const payoutStatus = decision === "release" ? "pending" : decision === "withhold" ? "withheld" : "held";
-      const payout = await paymentRepository.createPayout(
-        payment.recipientUserId,
-        payment.recipientAmountCents,
-        payment.id,
-        payoutStatus,
-        decision === "hold" ? holdUntil : undefined,
-      );
-
-      // "hold" doesn't notify yet -- the recipient is told once the hold-window sweep actually
-      // releases it (see hold-sweep.ts). Only an immediate "release" notifies right away.
-      if (decision === "release") {
-        await methods.for(payment).settlePayout(payout);
-        try {
-          await notificationClient.notify({
-            userId: payment.recipientUserId,
-            type: "payout_received",
-            referenceType: "payment",
-            referenceId: payment.id,
-            title: "Payout received",
-            body: `You've received a payout of ${formatAmount(payment.recipientAmountCents, payment.currency)}.`,
-          });
-        } catch (err) {
-          request.log.warn({ paymentId: payment.id, err }, "failed to send payout_received notification");
-        }
-      }
+      const payout = await createPayout(payment, decision, holdUntil, request.log);
 
       request.log.info({ paymentId: payment.id, payoutId: payout.id, decision }, "payout decided");
       return reply.code(201).send({ payoutId: payout.id, status: payout.status });
     },
   );
+
+  // a payment's status for another service (ai-notes-service checks a clip unlock was paid)
+  app.get<{ Params: { id: string } }>("/internal/payments/:id", async (request, reply) => {
+    const payment = await paymentRepository.getById(request.params.id);
+    if (!payment) return reply.code(404).send({ error: "payment not found" });
+    const { id, userId, type, referenceType, referenceId, status, amountCents, currency } = payment;
+    return { id, userId, type, referenceType, referenceId, status, amountCents, currency };
+  });
 
   // the signed-in person's teach-to-learn credits
   app.get("/credits", async (request) => {

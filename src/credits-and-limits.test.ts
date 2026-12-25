@@ -154,4 +154,21 @@ describe("answer clips", () => {
     expect(p?.platformFeeCents).toBe(300);
     expect(p?.recipientAmountCents).toBe(700);
   });
+
+  it("pays the helper as soon as the unlock is confirmed, once", async () => {
+    const { app } = setup();
+    const { paymentId } = await pay(app, { type: "answer_clip", referenceType: "clip_purchase", amountCents: 1000 });
+    const payouts = await app.inject({ method: "GET", url: "/payouts", headers: { "x-user-id": HELPER } });
+    expect(payouts.json()).toEqual([expect.objectContaining({ amountCents: 700, status: "pending" })]);
+    const again = await app.inject({ method: "POST", url: `/internal/payments/${paymentId}/release-payout`, headers: internal, payload: { decision: "release" } });
+    expect(again.statusCode).toBe(200);
+  });
+
+  it("tells other services whether a payment went through", async () => {
+    const { app } = setup();
+    const { paymentId } = await pay(app, { type: "answer_clip", referenceType: "clip_purchase", amountCents: 1000 });
+    const res = await app.inject({ method: "GET", url: `/internal/payments/${paymentId}`, headers: internal });
+    expect(res.json()).toMatchObject({ id: paymentId, userId: LEARNER, type: "answer_clip", status: "completed" });
+    expect((await app.inject({ method: "GET", url: `/internal/payments/${paymentId}` })).statusCode).toBe(401);
+  });
 });
